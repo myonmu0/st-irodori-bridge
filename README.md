@@ -17,7 +17,7 @@ cd /path/to/your/Irodori-TTS
 cd /path/to/your/st-irodori-bridge
 python3 ./st-irodori-bridge.py -v --irodori-dir /path/to/your/Irodori-TTS --host 127.0.0.1 --port 9040
 ```
-
+- Add --bf16, --quant int8 or --quant int4 to lower the VRAM usage.
 
 ## Security note
 - This bridge don't have authentication, so DON'T expose this bridge to external network which anyone can access. If you want to run in Vastai/Runpod don't open the port, instead use SSH Tunnel so only you can access.

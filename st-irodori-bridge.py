@@ -20,8 +20,10 @@ written to /dev/shm, then streamed back as audio/wav and deleted.
 Environment variables:
   IRODORI_HF_CHECKPOINT - HF repo id (default Aratako/Irodori-TTS-v4.1-Small)
   IRODORI_CHECKPOINT    - local checkpoint path; if set, used instead of HF
+  IRODORI_QUANT         - "int8"|"int4" to use a quantized checkpoint variant
+                         (default: none)
   IRODORI_MODEL_DEVICE  - inference device (default cuda)
-  IRODORI_MODEL_PRECISION - "fp32"|"bf16" (default fp32)
+  IRODORI_MODEL_PRECISION - "fp32"|"bf16" (default fp32; --bf16 overrides this to bf16)
   IRODORI_CODEC_DEVICE  - codec device (default <same as model>)
   IRODORI_CODEC_PRECISION - "fp32"|"bf16" (default fp32)
   IRODORI_CODEC_REPO    - codec HF repo (default Aratako/Semantic-DACVAE-Japanese-32dim)
@@ -37,6 +39,10 @@ Command line options:
   --irodori-dir DIR     - path to the Irodori-TTS repository checkout (required)
   --host HOST           - bind host (overrides IRODORI_HOST; default 127.0.0.1)
   --port PORT           - bind port (overrides IRODORI_PORT; default 7861)
+  -q, --quant {int8,int4} - use quantized checkpoint variant
+                         (ignored when --bf16 is also set; default: none)
+  --bf16                 - use BF16 model precision instead of FP32
+                         (ignored when -q is set; default: false)
   -h, --help            - show the option descriptions and exit
   -v, --verbose         - enable verbose debug logs (same as IRODORI_DEBUG=1)
 """
@@ -79,6 +85,19 @@ _parser.add_argument(
     default=int(os.environ.get("IRODORI_PORT", "7861")),
     metavar="PORT",
     help="bind port (default: value of IRODORI_PORT or 7861)",
+)
+_parser.add_argument(
+    "-q",
+    "--quant",
+    choices=["int8", "int4"],
+    default=os.environ.get("IRODORI_QUANT"),
+    help="use quantized checkpoint variant (int8-weight-only or int4-weight-only)",
+)
+_parser.add_argument(
+    "--bf16",
+    action="store_true",
+    default=False,
+    help="use BF16 model precision (default: FP32)",
 )
 _parser.add_argument(
     "-v",
@@ -124,10 +143,26 @@ from irodori_tts.inference_runtime import (
 
 
 # ── configuration ────────────────────────────────────────────────────────────
-HF_CHECKPOINT = os.environ.get("IRODORI_HF_CHECKPOINT", "Aratako/Irodori-TTS-v4.1-Small")
+_QUANT = ARGS.quant  # None | "int8" | "int4"
+
+# Hugging Face checkpoint id -> full HF path (owner/repo[/subfolder]).
+_HF_MODELS = {
+    None:   "Aratako/Irodori-TTS-v4.1-Small",
+    "int8": "Aratako/Irodori-TTS-v4.1-Small-Quantized/int8-weight-only",
+    "int4": "Aratako/Irodori-TTS-v4.1-Small-Quantized/int4-weight-only",
+}
+HF_CHECKPOINT = os.environ.get("IRODORI_HF_CHECKPOINT") or _HF_MODELS[_QUANT]
+
 LOCAL_CHECKPOINT = os.environ.get("IRODORI_CHECKPOINT")  # may be None
 MODEL_DEVICE = os.environ.get("IRODORI_MODEL_DEVICE", "cuda")
-MODEL_PRECISION = os.environ.get("IRODORI_MODEL_PRECISION", "fp32")
+# --bf16 flag overrides env; quantized checkpoints stick to fp32 (quant weights
+# are stored in int format, fp32 for the remaining unquantized layers is safe).
+if _QUANT:
+    MODEL_PRECISION = "fp32"
+elif ARGS.bf16:
+    MODEL_PRECISION = "bf16"
+else:
+    MODEL_PRECISION = os.environ.get("IRODORI_MODEL_PRECISION", "fp32")
 CODEC_DEVICE = os.environ.get("IRODORI_CODEC_DEVICE", MODEL_DEVICE)
 CODEC_PRECISION = os.environ.get("IRODORI_CODEC_PRECISION", "fp32")
 CODEC_REPO = os.environ.get("IRODORI_CODEC_REPO", "Aratako/Semantic-DACVAE-Japanese-32dim")
@@ -180,6 +215,8 @@ RUNTIME_KEY = RuntimeKey(
 
 
 # ── load the model once at import time ──────────────────────────────────────
+print(f"[st-irodori-bridge] checkpoint: {HF_CHECKPOINT}", file=sys.stderr, flush=True)
+print(f"[st-irodori-bridge] precision: {MODEL_PRECISION}", file=sys.stderr, flush=True)
 print(f"[st-irodori-bridge] loading runtime (this may take a while) ...", file=sys.stderr, flush=True)
 RUNTIME, RELOADED = get_cached_runtime(RUNTIME_KEY)
 print(
