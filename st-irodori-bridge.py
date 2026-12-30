@@ -5,7 +5,8 @@ Irodori-TTS SillyTavern bridge server — persistent runtime edition.
 Listens on 0.0.0.0:7861. Accepts a multipart POST containing:
   - form field "text"        : str   (the line to synthesize, required)
   - form field "caption"     : str   (optional style caption)
-  - form field "ref_count"   : str   (number of reference clips, "0" for --no-ref)
+  - form field "ref_count"   : str   (number of reference clips, "1" or more;
+                                         a request without a reference is rejected)
   - file parts named "ref_0","ref_1",... : reference wav files (ordered)
 
 Unlike calling `infer.py` as a subprocess (which reloads the model on every
@@ -17,8 +18,11 @@ Gradio web UI does, so subsequent requests are as fast as the web UI.
 Reference clips are written to /dev/shm (tmpfs) and the output wav is also
 written to /dev/shm, then streamed back as audio/wav and deleted.
 
+A reference clip is REQUIRED for synthesis: a request without one is rejected
+with HTTP 400.
+
 Environment variables:
-  IRODORI_HF_CHECKPOINT - HF repo id (default Aratako/Irodori-TTS-v4.1-Small)
+  IRODORI_HF_CHECKPOINT - HF repo id (default depends on --v4/--v5; see below)
   IRODORI_CHECKPOINT    - local checkpoint path; if set, used instead of HF
   IRODORI_QUANT         - "int8"|"int4" to use a quantized checkpoint variant
                          (default: none)
@@ -37,6 +41,10 @@ Environment variables:
 
 Command line options:
   --irodori-dir DIR     - path to the Irodori-TTS repository checkout (required)
+  --v4                  - bridge against the v4 API (repo must be checked out
+                         at tag v4); default checkpoint v4.1-Small
+  --v5                  - bridge against the v5 API (repo at main); this is the
+                         DEFAULT; default checkpoint v5-Small
   --host HOST           - bind host (overrides IRODORI_HOST; default 127.0.0.1)
   --port PORT           - bind port (overrides IRODORI_PORT; default 7861)
   -q, --quant {int8,int4} - use quantized checkpoint variant
@@ -74,6 +82,16 @@ _parser.add_argument(
     help="path to the Irodori-TTS repository checkout (required; e.g. /home/user/Irodori-TTS)",
 )
 _parser.add_argument(
+    "--v4",
+    action="store_true",
+    help="bridge against the Irodori-TTS v4 API (the repo must be checked out at tag v4)",
+)
+_parser.add_argument(
+    "--v5",
+    action="store_true",
+    help="bridge against the Irodori-TTS v5 API (the repo at main); this is the default",
+)
+_parser.add_argument(
     "--host",
     default=os.environ.get("IRODORI_HOST", "127.0.0.1"),
     metavar="HOST",
@@ -107,6 +125,10 @@ _parser.add_argument(
 )
 ARGS = _parser.parse_args()
 
+if ARGS.v4 and ARGS.v5:
+    _parser.error("--v4 and --v5 are mutually exclusive")
+MODE = "v4" if ARGS.v4 else "v5"
+
 if not ARGS.irodori_dir:
     _parser.error(
         "--irodori-dir is required: pass the path to the Irodori-TTS repository "
@@ -136,10 +158,12 @@ from irodori_tts.inference_runtime import (
     RuntimeKey,
     SamplingRequest,
     get_cached_runtime,
-    resolve_cfg_scales,
     save_wav,
     download_hf_checkpoint,
 )
+if MODE == "v4":
+    # resolve_cfg_scales was removed in v5 (guidance is resolved inside the runtime).
+    from irodori_tts.inference_runtime import resolve_cfg_scales
 
 
 # ── configuration ────────────────────────────────────────────────────────────
@@ -147,11 +171,18 @@ _QUANT = ARGS.quant  # None | "int8" | "int4"
 
 # Hugging Face checkpoint id -> full HF path (owner/repo[/subfolder]).
 _HF_MODELS = {
-    None:   "Aratako/Irodori-TTS-v4.1-Small",
-    "int8": "Aratako/Irodori-TTS-v4.1-Small-Quantized/int8-weight-only",
-    "int4": "Aratako/Irodori-TTS-v4.1-Small-Quantized/int4-weight-only",
+    "v4": {
+        None:   "Aratako/Irodori-TTS-v4.1-Small",
+        "int8": "Aratako/Irodori-TTS-v4.1-Small-Quantized/int8-weight-only",
+        "int4": "Aratako/Irodori-TTS-v4.1-Small-Quantized/int4-weight-only",
+    },
+    "v5": {
+        None:   "Aratako/Irodori-TTS-v5-Small",
+        "int8": "Aratako/Irodori-TTS-v5-Small-Quantized/int8-weight-only",
+        "int4": "Aratako/Irodori-TTS-v5-Small-Quantized/int4-weight-only",
+    },
 }
-HF_CHECKPOINT = os.environ.get("IRODORI_HF_CHECKPOINT") or _HF_MODELS[_QUANT]
+HF_CHECKPOINT = os.environ.get("IRODORI_HF_CHECKPOINT") or _HF_MODELS[MODE][_QUANT]
 
 LOCAL_CHECKPOINT = os.environ.get("IRODORI_CHECKPOINT")  # may be None
 MODEL_DEVICE = os.environ.get("IRODORI_MODEL_DEVICE", "cuda")
@@ -179,6 +210,32 @@ def _dbg(msg: str) -> None:
         print(f"[st-irodori-bridge] {msg}", file=sys.stderr, flush=True)
 
 
+# ── startup banner ───────────────────────────────────────────────────────────
+def _print_banner() -> None:
+    _mode_desc = {
+        "v4": "Irodori-TTS v4",
+        "v5": "Irodori-TTS v5",
+    }[MODE]
+    banner = f"""
+   ____ _____    ___               _            _   ____       _     _
+  / ___|_   _|  |_ _|_ __ ___   __| | ___  _ __(_) | __ ) _ __(_) __| | __ _  ___
+  \\___ \\ | |     | || '__/ _ \\ / _` |/ _ \\| '__| | |  _ \\| '__| |/ _` |/ _` |/ _ \\
+   ___) || |     | || | | (_) | (_| | (_) | |  | | | |_) | |  | | (_| | (_| |  __/
+  |____/ |_|    |___|_|  \\___/ \\__,_|\\___/|_|  |_| |____/|_|  |_|\\__,_|\\__, |\\___|
+                                                                       |___/
+
+  mode       : {_mode_desc}
+  checkpoint : {HF_CHECKPOINT}
+  quant      : {_QUANT or 'none'}
+  precision  : {MODEL_PRECISION}
+  listen     : {BIND_HOST}:{BIND_PORT}
+
+"""
+    print(banner, file=sys.stderr, flush=True)
+
+
+_print_banner()
+
 # ── checkpoint resolution ────────────────────────────────────────────────────
 def _resolve_checkpoint() -> str:
     if LOCAL_CHECKPOINT:
@@ -200,7 +257,7 @@ CHECKPOINT_PATH = _resolve_checkpoint()
 
 
 # ── runtime key (same construction as infer.py) ─────────────────────────────
-RUNTIME_KEY = RuntimeKey(
+_key_kwargs = dict(
     checkpoint=CHECKPOINT_PATH,
     model_device=MODEL_DEVICE,
     codec_repo=CODEC_REPO,
@@ -209,24 +266,32 @@ RUNTIME_KEY = RuntimeKey(
     codec_precision=CODEC_PRECISION,
     codec_deterministic_encode=True,
     codec_deterministic_decode=True,
-    compile_model=False,
-    compile_dynamic=False,
 )
-
+if MODE == "v4":
+    # compile_model / compile_dynamic were removed from RuntimeKey in v5.
+    _key_kwargs["compile_model"] = False
+    _key_kwargs["compile_dynamic"] = False
+RUNTIME_KEY = RuntimeKey(**_key_kwargs)
 
 # ── load the model once at import time ──────────────────────────────────────
-print(f"[st-irodori-bridge] checkpoint: {HF_CHECKPOINT}", file=sys.stderr, flush=True)
-print(f"[st-irodori-bridge] precision: {MODEL_PRECISION}", file=sys.stderr, flush=True)
-print(f"[st-irodori-bridge] loading runtime (this may take a while) ...", file=sys.stderr, flush=True)
+print("[st-irodori-bridge] loading runtime (this may take a while) ...", file=sys.stderr, flush=True)
 RUNTIME, RELOADED = get_cached_runtime(RUNTIME_KEY)
-print(
-    f"[st-irodori-bridge] runtime ready (reloaded={RELOADED}). "
-    f"speaker_condition={RUNTIME.model_cfg.use_speaker_condition_resolved} "
-    f"caption_condition={RUNTIME.model_cfg.use_caption_condition} "
-    f"meanflow={RUNTIME.model_cfg.flow_parameterization == 'meanflow'}",
-    file=sys.stderr,
-    flush=True,
-)
+if MODE == "v4":
+    print(
+        f"[st-irodori-bridge] runtime ready (reloaded={RELOADED}). "
+        f"speaker_condition={RUNTIME.model_cfg.use_speaker_condition_resolved} "
+        f"caption_condition={RUNTIME.model_cfg.use_caption_condition} "
+        f"meanflow={RUNTIME.model_cfg.flow_parameterization == 'meanflow'}",
+        file=sys.stderr,
+        flush=True,
+    )
+else:
+    print(
+        f"[st-irodori-bridge] runtime ready (reloaded={RELOADED}). "
+        f"meanflow={RUNTIME.model_cfg.flow_parameterization == 'meanflow'}",
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 def _num_steps_default() -> int | None:
@@ -254,23 +319,32 @@ _SYNTH_LOCK = threading.Lock()  # serialize synthesize calls (model is stateful)
 
 class Health(BaseModel):
     status: str
+    version: str
     checkpoint: str
     device: str
     precision: str
-    speaker_condition: bool
-    caption_condition: bool
+    speaker_condition: bool | None = None
+    caption_condition: bool | None = None
     meanflow: bool
 
 
 @app.get("/health")
 def health() -> Health:
+    if MODE == "v4":
+        speaker = bool(RUNTIME.model_cfg.use_speaker_condition_resolved)
+        caption = bool(RUNTIME.model_cfg.use_caption_condition)
+    else:
+        # v5 has no use_speaker_condition / use_caption_condition; the speaker
+        # comes from the reference audio, which this bridge always requires.
+        speaker = caption = None
     return Health(
         status="ok",
+        version=MODE,
         checkpoint=CHECKPOINT_PATH,
         device=MODEL_DEVICE,
         precision=MODEL_PRECISION,
-        speaker_condition=bool(RUNTIME.model_cfg.use_speaker_condition_resolved),
-        caption_condition=bool(RUNTIME.model_cfg.use_caption_condition),
+        speaker_condition=speaker,
+        caption_condition=caption,
         meanflow=bool(RUNTIME.model_cfg.flow_parameterization == "meanflow"),
     )
 
@@ -314,71 +388,88 @@ async def tts(
             p.write_bytes(data)
             ref_paths.append(p)
 
-        has_refs = bool(ref_paths)
-        use_speaker = bool(RUNTIME.model_cfg.use_speaker_condition_resolved) and has_refs
-
-        # Resolve CFG scales the same way infer.py does.
-        cfg_scale_text, cfg_scale_caption, cfg_scale_speaker, scale_messages = (
-            resolve_cfg_scales(
-                cfg_guidance_mode="independent",
-                cfg_scale_text=3.0,
-                cfg_scale_caption=3.0,
-                cfg_scale_speaker=5.0,
-                cfg_scale=None,
-                use_caption_condition=bool(
-                    RUNTIME.model_cfg.use_caption_condition
-                    and caption is not None
-                    and str(caption).strip() != ""
-                ),
-                use_speaker_condition=use_speaker,
+        if not ref_paths:
+            raise HTTPException(
+                status_code=400,
+                detail="reference audio is required: send at least one ref_N file with ref_count >= 1",
             )
-        )
-        for msg in scale_messages:
-            _dbg(f"cfg: {msg}")
 
-        req = SamplingRequest(
-            text=text,
-            caption=None if caption is None else str(caption),
-            ref_wav=None,
-            ref_wavs=[str(p) for p in ref_paths] if has_refs else None,
-            ref_latent=None,
-            ref_latents=None,
-            ref_embed=None,
-            no_ref=not has_refs,
-            ref_normalize_db=-16.0,
-            ref_ensure_max=True,
-            num_candidates=1,
-            decode_mode="sequential",
-            seconds=None,
-            duration_scale=1.0,
-            max_ref_seconds=None,
-            max_text_len=None,
-            max_caption_len=None,
-            num_steps=_num_steps_default(),
-            cfg_scale_text=cfg_scale_text,
-            cfg_scale_caption=cfg_scale_caption,
-            cfg_scale_speaker=cfg_scale_speaker,
-            cfg_guidance_mode="independent",
-            cfg_scale=None,
-            cfg_min_t=0.5,
-            cfg_max_t=1.0,
-            truncation_factor=None,
-            rescale_k=None,
-            rescale_sigma=None,
-            context_kv_cache=True,
-            speaker_kv_scale=None,
-            speaker_kv_min_t=None,
-            speaker_kv_max_layers=None,
-            speaker_uncond_mode="mask",
-            seed=None,
-            t_schedule_mode="linear",
-            sway_coeff=-1.0,
-            trim_tail=True,
-            tail_window_size=20,
-            tail_std_threshold=0.05,
-            tail_mean_threshold=0.1,
-            lora_adapter=None,
-        )
+        if MODE == "v4":
+            has_refs = True
+            use_speaker = bool(RUNTIME.model_cfg.use_speaker_condition_resolved) and has_refs
+
+            # Resolve CFG scales the same way infer.py does.
+            cfg_scale_text, cfg_scale_caption, cfg_scale_speaker, scale_messages = (
+                resolve_cfg_scales(
+                    cfg_guidance_mode="independent",
+                    cfg_scale_text=3.0,
+                    cfg_scale_caption=3.0,
+                    cfg_scale_speaker=5.0,
+                    cfg_scale=None,
+                    use_caption_condition=bool(
+                        RUNTIME.model_cfg.use_caption_condition
+                        and caption is not None
+                        and str(caption).strip() != ""
+                    ),
+                    use_speaker_condition=use_speaker,
+                )
+            )
+            for msg in scale_messages:
+                _dbg(f"cfg: {msg}")
+
+            req = SamplingRequest(
+                text=text,
+                caption=None if caption is None else str(caption),
+                ref_wav=None,
+                ref_wavs=[str(p) for p in ref_paths],
+                ref_latent=None,
+                ref_latents=None,
+                ref_embed=None,
+                no_ref=False,
+                ref_normalize_db=-16.0,
+                ref_ensure_max=True,
+                num_candidates=1,
+                decode_mode="sequential",
+                seconds=None,
+                duration_scale=1.0,
+                max_ref_seconds=None,
+                max_text_len=None,
+                max_caption_len=None,
+                num_steps=_num_steps_default(),
+                cfg_scale_text=cfg_scale_text,
+                cfg_scale_caption=cfg_scale_caption,
+                cfg_scale_speaker=cfg_scale_speaker,
+                cfg_guidance_mode="independent",
+                cfg_scale=None,
+                cfg_min_t=0.5,
+                cfg_max_t=1.0,
+                truncation_factor=None,
+                rescale_k=None,
+                rescale_sigma=None,
+                context_kv_cache=True,
+                speaker_kv_scale=None,
+                speaker_kv_min_t=None,
+                speaker_kv_max_layers=None,
+                speaker_uncond_mode="mask",
+                seed=None,
+                t_schedule_mode="linear",
+                sway_coeff=-1.0,
+                trim_tail=True,
+                tail_window_size=20,
+                tail_std_threshold=0.05,
+                tail_mean_threshold=0.1,
+                lora_adapter=None,
+            )
+        else:
+            # v5: the ST caption is a delivery description -> style_caption.
+            # All other options keep their v5 defaults.
+            req = SamplingRequest(
+                text=text,
+                style_caption=None if caption is None else str(caption),
+                ref_wavs=[str(p) for p in ref_paths],
+                num_candidates=1,
+                num_steps=_num_steps_default(),
+            )
 
         _dbg(f"synthesize: text={text!r} refs={[str(p) for p in ref_paths]} "
              f"caption={caption!r} steps={req.num_steps}")
@@ -489,7 +580,7 @@ if WARMUP:
                 num_candidates=1,
                 num_steps=_num_steps_default(),
             )
-        else:
+        elif MODE == "v4":
             _dbg("warmup: no warmup reference available; priming --no-ref ...")
             warm = SamplingRequest(
                 text="こんにちは。",
@@ -497,9 +588,14 @@ if WARMUP:
                 num_candidates=1,
                 num_steps=_num_steps_default(),
             )
-        with _SYNTH_LOCK:
-            RUNTIME.synthesize(warm, log_fn=_dbg if DEBUG else None)
-        _dbg("warmup: done")
+        else:
+            # v5 has no no_ref; skip the warmup instead.
+            warm = None
+            _dbg("warmup: skipped (no reference available and v5 requires one)")
+        if warm is not None:
+            with _SYNTH_LOCK:
+                RUNTIME.synthesize(warm, log_fn=_dbg if DEBUG else None)
+            _dbg("warmup: done")
     except Exception as exc:  # noqa: BLE001
         _dbg(f"warmup failed (non-fatal): {exc}")
         print(f"[st-irodori-bridge] warmup failed (non-fatal): {exc}", file=sys.stderr, flush=True)
